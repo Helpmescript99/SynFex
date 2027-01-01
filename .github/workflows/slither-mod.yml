@@ -1,0 +1,32 @@
+﻿name: Build SlitherMod Dylib
+on:
+  push:
+    paths:
+      - "SynFexApp/SlitherSrc/**"
+      - ".github/workflows/slither-mod.yml"
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install xcodegen
+        run: brew install xcodegen
+      - name: Generate project
+        working-directory: SynFexApp
+        run: xcodegen -s SlitherModProject.yml generate
+      - name: Build dylib
+        working-directory: SynFexApp
+        run: |
+          set -euxo pipefail
+          xcodebuild -project SlitherMod.xcodeproj -scheme SlitherMod -sdk iphoneos -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO build
+          mkdir -p "$GITHUB_WORKSPACE/out"
+          CAND=$(find build -type f \( -name "libSlitherMod.dylib" -o -name "SlitherMod" \) | head -n 1 || true)
+          echo "CAND=$CAND"
+          cp "$CAND" "$GITHUB_WORKSPACE/out/libSlitherMod.dylib"
+          ls -la "$GITHUB_WORKSPACE/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SlitherMod-dylib
+          path: out/libSlitherMod.dylib
+          if-no-files-found: error
