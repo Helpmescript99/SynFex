@@ -1,0 +1,23 @@
+﻿name: SlitherMod
+options:
+  bundleIdPrefix: com.mirco
+targets:
+  SlitherMod:
+    type: library.dynamic
+    platform: iOS
+    sources:
+      - path: SlitherSrc
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.mirco.slithermod
+        PRODUCT_NAME: SlitherMod
+        MACH_O_TYPE: mh_dylib
+        EXECUTABLE_PREFIX: lib
+        EXECUTABLE_EXTENSION: dylib
+        DYLIB_INSTALL_NAME_BASE: "@executable_path/Frameworks"
+        LD_RUNPATH_SEARCH_PATHS: "@executable_path/Frameworks"
+        IPHONEOS_DEPLOYMENT_TARGET: "12.0"
+        TARGETED_DEVICE_FAMILY: 1
+        GENERATE_INFOPLIST_FILE: YES
+        CODE_SIGNING_ALLOWED: NO
+        OTHER_LDFLAGS: "-framework UIKit -framework StoreKit -framework Foundation"
