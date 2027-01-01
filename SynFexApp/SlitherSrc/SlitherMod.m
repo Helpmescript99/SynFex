@@ -1,8 +1,7 @@
 ﻿#import <UIKit/UIKit.h>
 #import <StoreKit/StoreKit.h>
-#import <OpenGLES/ES2/gl.h>
-#import <OpenGLES/ES2/glext.h>
 #import <objc/runtime.h>
+#import <dlfcn.h>
 
 static float gZoom = 1.5f;
 static BOOL gNoAds = YES;
@@ -41,15 +40,9 @@ static BOOL gNoAds = YES;
     });
 }
 
-static void swizzleViewport(void) {
-    static dispatch_once_t once;
-    dispatch_once(&once, ^{
-        void *sym = dlsym(RTLD_DEFAULT, "glViewport");
-        if (!sym) return;
-        static void (*orig_glViewport)(GLint, GLint, GLsizei, GLsizei);
-        orig_glViewport = (void (*)(GLint, GLint, GLsizei, GLsizei))sym;
-        NSLog(@"[SynFex] glViewport found %p", sym);
-    });
++ (void)logViewportSymbol {
+    void *sym = dlsym(RTLD_DEFAULT, "glViewport");
+    NSLog(@"[SynFex] glViewport sym %p", sym);
 }
 
 + (void)showPanel {
@@ -90,11 +83,7 @@ static void swizzleViewport(void) {
     switch (sender.tag) {
         case 0: gZoom = MIN(4.0f, gZoom + 0.25f); break;
         case 1: gZoom = MAX(0.5f, gZoom - 0.25f); break;
-        case 2: break;
-        case 3: break;
-        case 4: break;
-        case 5: break;
-        case 6: break;
+        default: break;
     }
     NSLog(@"[SynFex] tap %ld zoom %.2f", (long)sender.tag, gZoom);
 }
@@ -105,10 +94,8 @@ __attribute__((constructor))
 static void synfex_slither_init(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [SlitherModPanel applyIAPKill];
-        swizzleViewport();
+        [SlitherModPanel logViewportSymbol];
         [SlitherModPanel showPanel];
         NSLog(@"[SynFex] SlitherMod dylib loaded");
     });
 }
-
-// build trigger
