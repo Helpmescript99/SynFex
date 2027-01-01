@@ -1,4 +1,4 @@
-﻿name: SlitherMod
+name: SlitherMod
 options:
   bundleIdPrefix: com.mirco
 targets:

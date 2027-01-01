@@ -1,8 +1,9 @@
-﻿name: Build SlitherMod Dylib
+name: Build SlitherMod Dylib
 on:
   push:
     paths:
       - "SynFexApp/SlitherSrc/**"
+      - "SynFexApp/project.yml"
       - ".github/workflows/slither-mod.yml"
   workflow_dispatch:
 jobs:
@@ -14,7 +15,7 @@ jobs:
         run: brew install xcodegen
       - name: Generate project
         working-directory: SynFexApp
-        run: xcodegen -s SlitherModProject.yml generate
+        run: xcodegen generate
       - name: Build dylib
         working-directory: SynFexApp
         run: |
@@ -30,4 +31,3 @@ jobs:
           name: SlitherMod-dylib
           path: out/libSlitherMod.dylib
           if-no-files-found: error
-
