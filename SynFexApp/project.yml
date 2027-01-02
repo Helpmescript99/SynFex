@@ -21,3 +21,4 @@ targets:
         GENERATE_INFOPLIST_FILE: YES
         CODE_SIGNING_ALLOWED: NO
         OTHER_LDFLAGS: "-framework UIKit -framework StoreKit -framework Foundation -framework QuartzCore"
+
