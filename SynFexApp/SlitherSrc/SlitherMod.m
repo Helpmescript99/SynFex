@@ -6,7 +6,11 @@
 #import <mach/mach_time.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#import <mach-o/nlist.h>
+#import <mach/vm_param.h>
 #import <sys/mman.h>
+#import <sys/time.h>
+#import <time.h>
 #import <string.h>
 #import <math.h>
 #import <QuartzCore/QuartzCore.h>
@@ -22,11 +26,72 @@ static float gZoomScale = 1.0f;
 static BOOL gNoAds = YES, gSpeed = NO, gMagnet = NO, gSize = NO, gAuto = NO, gInv = NO;
 static float gSpeedFactor = 2.0f;
 
-// --- GL matrix zoom GOT patch ---
+static int gGlPatched = 0, gGlCalls = 0;
+static int gTimePatched = 0, gTimeCalls = 0;
+static int gTsCalls = 0;
+
+// ---- rebind by symbol name ----
+static int rebind_symbol(const char *name, void *repl) {
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    if (!mh || mh->magic != MH_MAGIC_64) return 0;
+
+    struct symtab_command *symtab = NULL;
+    struct dysymtab_command *dysym = NULL;
+    struct load_command *lc = (struct load_command *)((uint8_t *)mh + sizeof(struct mach_header_64));
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (lc->cmd == LC_SYMTAB) symtab = (struct symtab_command *)lc;
+        if (lc->cmd == LC_DYSYMTAB) dysym = (struct dysymtab_command *)lc;
+        lc = (struct load_command *)((uint8_t *)lc + lc->cmdsize);
+    }
+    if (!symtab || !dysym) return 0;
+
+    struct nlist_64 *nl = (struct nlist_64 *)((uint8_t *)mh + symtab->symoff);
+    const char *strbase = (const char *)mh + symtab->stroff;
+    uint32_t *indirect = (uint32_t *)((uint8_t *)mh + dysym->indirectsymoff);
+
+    uint32_t symidx = UINT32_MAX;
+    for (uint32_t i = 0; i < symtab->nsyms; i++) {
+        const char *nm = strbase + nl[i].n_un.n_strx;
+        if (nm && strcmp(nm, name) == 0) { symidx = i; break; }
+    }
+    if (symidx == UINT32_MAX) return 0;
+
+    int patched = 0;
+    lc = (struct load_command *)((uint8_t *)mh + sizeof(struct mach_header_64));
+    for (uint32_t i = 0; i < mh->ncmds; i++) {
+        if (lc->cmd == LC_SEGMENT_64) {
+            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
+            struct section_64 *sect = (struct section_64 *)((uint8_t *)seg + sizeof(*seg));
+            for (uint32_t j = 0; j < seg->nsects; j++, sect++) {
+                uint32_t type = sect->flags & SECTION_TYPE;
+                if (type != S_LAZY_SYMBOL_POINTERS && type != S_NON_LAZY_SYMBOL_POINTERS) continue;
+                if (sect->size < 8 || sect->reserved1 == 0) continue;
+                uint32_t *ind = indirect + sect->reserved1;
+                size_t cnt = sect->size / sizeof(void *);
+                void **ptrs = (void **)(slide + sect->addr);
+                for (size_t k = 0; k < cnt; k++) {
+                    if (ind[k] == symidx) {
+                        uintptr_t page = ((uintptr_t)&ptrs[k]) & ~(0x4000 - 1);
+                        vm_size_t len = 0x4000;
+                        vm_protect(mach_task_self(), page, len, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+                        ptrs[k] = repl;
+                        vm_protect(mach_task_self(), page, len, false, VM_PROT_READ);
+                        patched++;
+                    }
+                }
+            }
+        }
+        lc = (struct load_command *)((uint8_t *)lc + lc->cmdsize);
+    }
+    return patched;
+}
+
+// ---- GL zoom ----
 typedef void (*glUniformMatrix4fv_t)(int, int, unsigned char, const float *);
 static glUniformMatrix4fv_t gOrigMatrix4fv = NULL;
-
 static void my_glUniformMatrix4fv(int loc, int count, unsigned char trans, const float *val) {
+    gGlCalls++;
     if (!gOrigMatrix4fv) return;
     if (gZoomScale == 1.0f || count != 1 || !val) { gOrigMatrix4fv(loc, count, trans, val); return; }
     float m[16]; memcpy(m, val, sizeof(m));
@@ -37,81 +102,65 @@ static void my_glUniformMatrix4fv(int loc, int count, unsigned char trans, const
     gOrigMatrix4fv(loc, count, trans, m);
 }
 
-// --- mach_absolute_time GOT patch for speed ---
-typedef uint64_t (*mach_time_t)(void);
-static mach_time_t gOrigMachTime = NULL;
+// ---- time scaling ----
+static int (*gOrigTod)(struct timeval*, void*) = NULL;
+static struct timeval gTodBase; static BOOL gTodSet = NO;
+static int my_gettimeofday(struct timeval *tv, void *tz) {
+    gTimeCalls++;
+    if (!gOrigTod) return -1;
+    int r = gOrigTod(tv, tz);
+    if (r == 0 && tv && gSpeed) {
+        if (!gTodSet) { gTodBase = *tv; gTodSet = YES; }
+        double b = gTodBase.tv_sec + gTodBase.tv_usec / 1e6;
+        double n = tv->tv_sec + tv->tv_usec / 1e6;
+        double s = b + (n - b) * gSpeedFactor;
+        tv->tv_sec = (time_t)s; tv->tv_usec = (suseconds_t)((s - (time_t)s) * 1e6);
+    }
+    return r;
+}
 
-static uint64_t my_mach_time(void) {
-    if (!gOrigMachTime) return 0;
-    uint64_t t = gOrigMachTime();
+static int (*gOrigClock)(clockid_t, struct timespec*) = NULL;
+static struct timespec gMonoBase; static BOOL gMonoSet = NO;
+static int my_clock_gettime(clockid_t clk, struct timespec *ts) {
+    gTimeCalls++;
+    if (!gOrigClock) return -1;
+    int r = gOrigClock(clk, ts);
+    if (r == 0 && ts && gSpeed && (clk == CLOCK_MONOTONIC || clk == CLOCK_MONOTONIC_RAW)) {
+        if (!gMonoSet) { gMonoBase = *ts; gMonoSet = YES; }
+        double b = gMonoBase.tv_sec + gMonoBase.tv_nsec / 1e9;
+        double n = ts->tv_sec + ts->tv_nsec / 1e9;
+        double s = b + (n - b) * gSpeedFactor;
+        ts->tv_sec = (time_t)s; ts->tv_nsec = (long)((s - (time_t)s) * 1e9);
+    }
+    return r;
+}
+
+static uint64_t (*gOrigMach)(void) = NULL;
+static uint64_t gMachBase = 0; static BOOL gMachSet = NO;
+static uint64_t my_mach_absolute_time(void) {
+    gTimeCalls++;
+    if (!gOrigMach) return 0;
+    uint64_t t = gOrigMach();
     if (!gSpeed) return t;
-    static uint64_t base = 0; static BOOL bs = NO;
-    if (!bs) { base = t; bs = YES; }
-    return base + (uint64_t)((double)(t - base) * gSpeedFactor);
+    if (!gMachSet) { gMachBase = t; gMachSet = YES; }
+    return gMachBase + (uint64_t)((double)(t - gMachBase) * gSpeedFactor);
 }
 
-static BOOL patch_got(void *origPtr, void *newPtr) {
-    if (!origPtr) return NO;
-    const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
-    intptr_t slide = _dyld_get_image_vmaddr_slide(0);
-    if (!mh || mh->magic != MH_MAGIC_64) return NO;
-    struct load_command *lc = (struct load_command *)((uint8_t *)mh + sizeof(struct mach_header_64));
-    for (uint32_t i = 0; i < mh->ncmds; i++) {
-        if (lc->cmd == LC_SEGMENT_64) {
-            struct segment_command_64 *seg = (struct segment_command_64 *)lc;
-            struct section_64 *sect = (struct section_64 *)((uint8_t *)seg + sizeof(*seg));
-            for (uint32_t j = 0; j < seg->nsects; j++, sect++) {
-                const char *sn = sect->sectname;
-                if (strcmp(sn, "__got") && strcmp(sn, "__la_symbol_ptr") &&
-                    strcmp(sn, "__auth_got") && strcmp(sn, "__const") && strcmp(sn, "__data")) continue;
-                if (sect->size < 8) continue;
-                uintptr_t start = (uintptr_t)(slide + sect->addr);
-                size_t cnt = sect->size / sizeof(void *);
-                void **ptrs = (void **)start;
-                for (size_t k = 0; k < cnt; k++) {
-                    if (ptrs[k] == origPtr) {
-                        uintptr_t page = start & ~(0x4000 - 1);
-                        vm_size_t len = (start + sect->size) - page;
-                        vm_protect(mach_task_self(), page, len, false, VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-                        ptrs[k] = newPtr;
-                        vm_protect(mach_task_self(), page, len, false, VM_PROT_READ);
-                        return YES;
-                    }
-                }
-            }
-        }
-        lc = (struct load_command *)((uint8_t *)lc + lc->cmdsize);
-    }
-    return NO;
+static double (*gOrigCFTime)(void) = NULL;
+static double gCFBase = 0; static BOOL gCFSet = NO;
+static double my_CFAbsoluteTimeGetCurrent(void) {
+    gTimeCalls++;
+    if (!gOrigCFTime) return 0;
+    double t = gOrigCFTime();
+    if (!gSpeed) return t;
+    if (!gCFSet) { gCFBase = t; gCFSet = YES; }
+    return gCFBase + (t - gCFBase) * gSpeedFactor;
 }
 
-static void patch_gl_matrix_hook(int attempt) {
-    if (gOrigMatrix4fv) return;
-    void *orig = dlsym(RTLD_DEFAULT, "glUniformMatrix4fv");
-    if (!orig) return;
-    gOrigMatrix4fv = (glUniformMatrix4fv_t)orig;
-    if (patch_got(orig, (void *)my_glUniformMatrix4fv)) {
-        NSLog(@"[SynFex] glUniformMatrix4fv patched");
-        return;
-    }
-    if (attempt < 10) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ patch_gl_matrix_hook(attempt + 1); });
-}
-
-static void patch_mach_time_hook(int attempt) {
-    if (gOrigMachTime) return;
-    void *orig = dlsym(RTLD_DEFAULT, "mach_absolute_time");
-    if (!orig) return;
-    gOrigMachTime = (mach_time_t)orig;
-    if (patch_got(orig, (void *)my_mach_time)) {
-        NSLog(@"[SynFex] mach_absolute_time patched");
-        return;
-    }
-    if (attempt < 10) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ patch_mach_time_hook(attempt + 1); });
-}
-
-// --- CADisplayLink.timestamp swizzle ---
+// ---- CADisplayLink timestamp swizzle ----
 static double (*gOrigTimestamp)(id, SEL) = NULL;
 static double my_timestamp(id self, SEL _cmd) {
+    gTsCalls++;
     if (!gOrigTimestamp) return 0;
     double t = gOrigTimestamp(self, _cmd);
     if (!gSpeed) return t;
@@ -119,7 +168,6 @@ static double my_timestamp(id self, SEL _cmd) {
     if (!bs) { base = t; bs = YES; }
     return base + (t - base) * gSpeedFactor;
 }
-
 static void swizzleDisplayLink(void) {
     Class cl = NSClassFromString(@"CADisplayLink");
     if (!cl) return;
@@ -127,10 +175,12 @@ static void swizzleDisplayLink(void) {
     if (!m) return;
     gOrigTimestamp = (double (*)(id, SEL))method_getImplementation(m);
     method_setImplementation(m, (IMP)my_timestamp);
-    NSLog(@"[SynFex] CADisplayLink.timestamp swizzled");
 }
 
+static void resetTimeBases(void) { gTodSet = NO; gMonoSet = NO; gMachSet = NO; gCFSet = NO; }
+
 @interface SlitherModPanel : NSObject
++ (void)refreshUI;
 @end
 
 @implementation SlitherModPanel
@@ -146,7 +196,6 @@ static void swizzleDisplayLink(void) {
                 IMP orig = method_getImplementation(m);
                 method_setImplementation(m, imp_implementationWithBlock(^(id self, id trx) {
                     ((void(*)(id, SEL, id))orig)(self, sel, trx);
-                    NSLog(@"[SynFex] IAP auto-finish");
                 }));
             }
         }
@@ -172,7 +221,9 @@ static void swizzleDisplayLink(void) {
 }
 
 + (void)refreshUI {
-    if (gStatus) gStatus.text = [NSString stringWithFormat:@"Zoom %.2fx  Speed x%.1f", gZoomScale, gSpeed ? gSpeedFactor : 1.0f];
+    if (gStatus) {
+        gStatus.text = [NSString stringWithFormat:@"GL p%d c%d\nT p%d c%d  TS %d", gGlPatched, gGlCalls, gTimePatched, gTimeCalls, gTsCalls];
+    }
     for (UIButton *b in gToggleButtons) {
         NSInteger tag = b.tag;
         BOOL on = NO; NSString *base = @"";
@@ -194,7 +245,7 @@ static void swizzleDisplayLink(void) {
 + (void)tapToggle:(UIButton *)sender {
     switch (sender.tag) {
         case 1: gNoAds = !gNoAds; break;
-        case 2: gSpeed = !gSpeed; break;
+        case 2: gSpeed = !gSpeed; resetTimeBases(); break;
         case 3: gMagnet = !gMagnet; break;
         case 4: gSize = !gSize; break;
         case 5: gAuto = !gAuto; break;
@@ -206,14 +257,14 @@ static void swizzleDisplayLink(void) {
 + (void)toggleMinimize {
     gMinimized = !gMinimized;
     CGRect scr = UIScreen.mainScreen.bounds;
-    CGRect panelRect = CGRectMake(scr.size.width - 250, 70, 230, 400);
+    CGRect panelRect = CGRectMake(scr.size.width - 250, 70, 230, 420);
     CGRect fabRect = CGRectMake(scr.size.width - 64, 70, 52, 52);
     if (gMinimized) { gPanel.hidden = YES; gFab.hidden = NO; if (gWin) gWin.frame = fabRect; }
     else { gPanel.hidden = NO; gFab.hidden = YES; if (gWin) gWin.frame = panelRect; }
 }
 
 + (void)buildPanelInView:(UIView *)rootView {
-    CGFloat w = 230, h = 400;
+    CGFloat w = 230, h = 420;
     gPanel = [[UIView alloc] initWithFrame:CGRectMake(0, 0, w, h)];
     gPanel.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.8];
     gPanel.layer.cornerRadius = 16;
@@ -232,11 +283,12 @@ static void swizzleDisplayLink(void) {
     [min addTarget:self action:@selector(toggleMinimize) forControlEvents:UIControlEventTouchUpInside];
     [gPanel addSubview:min];
 
-    gStatus = [[UILabel alloc] initWithFrame:CGRectMake(14, 34, 200, 18)];
-    gStatus.textColor = UIColor.lightGrayColor; gStatus.font = [UIFont systemFontOfSize:11];
+    gStatus = [[UILabel alloc] initWithFrame:CGRectMake(14, 34, 210, 44)];
+    gStatus.numberOfLines = 2;
+    gStatus.textColor = UIColor.lightGrayColor; gStatus.font = [UIFont systemFontOfSize:10];
     [gPanel addSubview:gStatus];
 
-    CGFloat y = 58;
+    CGFloat y = 82;
     UIButton *zOut = [UIButton buttonWithType:UIButtonTypeSystem];
     zOut.frame = CGRectMake(14, y, w - 28, 32);
     [zOut setTitle:@"Zoom Out (+)" forState:UIControlStateNormal];
@@ -286,7 +338,7 @@ static void swizzleDisplayLink(void) {
 + (void)showPanel {
     if (gWin) return;
     CGRect scr = UIScreen.mainScreen.bounds;
-    CGRect winRect = CGRectMake(scr.size.width - 250, 70, 230, 400);
+    CGRect winRect = CGRectMake(scr.size.width - 250, 70, 230, 420);
     UIWindowScene *scene = [self activeScene];
     if (@available(iOS 13.0, *)) { if (scene) gWin = [[UIWindow alloc] initWithWindowScene:scene]; }
     if (!gWin) gWin = [[UIWindow alloc] initWithFrame:winRect];
@@ -299,21 +351,39 @@ static void swizzleDisplayLink(void) {
     gWin.hidden = NO;
     [gWin makeKeyAndVisible];
     [self buildPanelInView:vc.view];
-    NSLog(@"[SynFex] panel shown");
 }
 
 @end
+
+static void installHooks(void) {
+    gOrigMatrix4fv = (glUniformMatrix4fv_t)dlsym(RTLD_DEFAULT, "glUniformMatrix4fv");
+    if (gOrigMatrix4fv) gGlPatched = rebind_symbol("_glUniformMatrix4fv", (void *)my_glUniformMatrix4fv);
+
+    gOrigTod = dlsym(RTLD_DEFAULT, "gettimeofday");
+    gOrigClock = dlsym(RTLD_DEFAULT, "clock_gettime");
+    gOrigMach = dlsym(RTLD_DEFAULT, "mach_absolute_time");
+    gOrigCFTime = dlsym(RTLD_DEFAULT, "CFAbsoluteTimeGetCurrent");
+
+    int p = 0;
+    if (gOrigTod) p += rebind_symbol("_gettimeofday", (void *)my_gettimeofday);
+    if (gOrigClock) p += rebind_symbol("_clock_gettime", (void *)my_clock_gettime);
+    if (gOrigMach) p += rebind_symbol("_mach_absolute_time", (void *)my_mach_absolute_time);
+    if (gOrigCFTime) p += rebind_symbol("_CFAbsoluteTimeGetCurrent", (void *)my_CFAbsoluteTimeGetCurrent);
+    gTimePatched = p;
+
+    swizzleDisplayLink();
+}
 
 __attribute__((constructor))
 static void synfex_slither_init(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         [SlitherModPanel applyIAPKill];
-        patch_gl_matrix_hook(0);
-        patch_mach_time_hook(0);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            swizzleDisplayLink();
-        });
+        installHooks();
         [SlitherModPanel showPanel];
-        NSLog(@"[SynFex] SlitherMod loaded");
+        dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0), 500 * NSEC_PER_MSEC, 0);
+        dispatch_source_set_event_handler(t, ^{ [SlitherModPanel refreshUI]; });
+        dispatch_resume(t);
+        NSLog(@"[SynFex] loaded glP=%d timeP=%d", gGlPatched, gTimePatched);
     });
 }
